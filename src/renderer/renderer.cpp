@@ -23,7 +23,7 @@ struct Frame   { vk::UniqueFence fence; vk::UniqueSemaphore acquired; vk::Unique
 struct Target  { Texture depth; vk::UniqueImageView color; vk::UniqueFramebuffer framebuffer;
                  vk::UniqueSemaphore presented; };
 struct Swap    { vk::Extent2D extent; vk::UniqueSwapchainKHR chain; std::vector<Target> targets;
-                 bool fseAllowed = false; HMONITOR monitor{}; };
+                 bool reflexEnabled = false; bool fseAllowed = false; HMONITOR monitor{}; };
 
 using Frustum = std::array<std::array<float, 4>, 6>;
 
@@ -77,6 +77,22 @@ struct Renderer::State : Resources
     double msPerTick{}, gpuMs = -1;
     std::string gpuName;
 
+    bool hasReflex{};
+    vk::UniqueSemaphore sleepSemaphore;
+    uint64_t sleepValue{}, presentId{};
+    PFN_vkSetLatencySleepModeNV setSleepMode{};
+    PFN_vkLatencySleepNV latencySleep{};
+    PFN_vkSetLatencyMarkerNV setMarker{};
+    uint64_t latencyFrame{};
+    void mark(VkLatencyMarkerNV marker)
+    {
+        if (!swap || !swap->reflexEnabled) return;
+        VkSetLatencyMarkerInfoNV info{VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV};
+        info.presentID = latencyFrame;
+        info.marker = marker;
+        setMarker(*device,*swap->chain,&info);
+    }
+
     bool hasFseExt = false, wantFullScreen = true, wantAcquire = true, fseAcquired = false;
     PFN_vkAcquireFullScreenExclusiveModeEXT pfnAcquireFse = nullptr;
     PFN_vkReleaseFullScreenExclusiveModeEXT pfnReleaseFse = nullptr;
@@ -88,15 +104,26 @@ struct Renderer::State : Resources
         bool hasSurfCaps2 = std::any_of(instProps.begin(), instProps.end(), [](auto e) {
             return strcmp(e.extensionName, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) == 0;
         });
+        if (std::any_of(instProps.begin(), instProps.end(), [](const auto &ext) {
+            return strcmp(ext.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0;
+        })) exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
         if (hasSurfCaps2) exts.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
 
+#ifdef PRTX_DLSS
+        bool ngxExtensions = Dlss::extensions(nullptr,nullptr,exts,instProps);
+#endif
         vk::ApplicationInfo appInfo("PRTX Map Viewer", 1, nullptr, 0, VK_API_VERSION_1_3);
         instance = vk::createInstanceUnique(
             vk::InstanceCreateInfo().setPApplicationInfo(&appInfo).setPEnabledExtensionNames(exts));
         surface = instance->createWin32SurfaceKHRUnique(
             vk::Win32SurfaceCreateInfoKHR({}, GetModuleHandleW(nullptr), hwnd));
 
-        for (auto gpu : instance->enumeratePhysicalDevices())
+        auto adapters = instance->enumeratePhysicalDevices();
+        std::stable_partition(adapters.begin(),adapters.end(),[](auto gpu) {
+            auto p=gpu.getProperties();
+            return p.vendorID==0x10de && p.deviceType==vk::PhysicalDeviceType::eDiscreteGpu;
+        });
+        for (auto gpu : adapters)
         {
             auto ext = gpu.enumerateDeviceExtensionProperties();
             auto hasExt = [&](const char *name) {
@@ -110,6 +137,10 @@ struct Renderer::State : Resources
                 if ((families[i].queueFlags & vk::QueueFlagBits::eGraphics) &&
                     (families[i].queueFlags & vk::QueueFlagBits::eCompute) && gpu.getSurfaceSupportKHR(i, *surface))
                 {
+                    auto features = gpu.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceTimelineSemaphoreFeatures, vk::PhysicalDevicePresentIdFeaturesKHR>();
+                    hasReflex = hasExt(VK_NV_LOW_LATENCY_2_EXTENSION_NAME) && hasExt(VK_KHR_PRESENT_ID_EXTENSION_NAME)
+                        && features.get<vk::PhysicalDeviceTimelineSemaphoreFeatures>().timelineSemaphore
+                        && features.get<vk::PhysicalDevicePresentIdFeaturesKHR>().presentId;
                     physical  = gpu;
                     family    = i;
                     hasFseExt = hasSurfCaps2 && hasExt(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
@@ -132,7 +163,46 @@ struct Renderer::State : Resources
         vk::DeviceQueueCreateInfo qi({}, family, 1, &priority);
         std::vector<const char *> devExts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
         if (hasFseExt) devExts.push_back(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
-        device = physical.createDeviceUnique(vk::DeviceCreateInfo({}, qi, {}, devExts));
+        auto cacheFeatures = physical.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan12Features, vk::PhysicalDevice16BitStorageFeatures>();
+        auto &v12 = cacheFeatures.get<vk::PhysicalDeviceVulkan12Features>();
+        cacheSupported = cacheFeatures.get<vk::PhysicalDeviceFeatures2>().features.shaderInt64 &&
+            v12.bufferDeviceAddress && v12.shaderFloat16 && v12.shaderBufferInt64Atomics &&
+            cacheFeatures.get<vk::PhysicalDevice16BitStorageFeatures>().storageBuffer16BitAccess;
+        vk::PhysicalDevice16BitStorageFeatures narrow;
+        narrow.storageBuffer16BitAccess = cacheSupported;
+        vk::PhysicalDeviceVulkan12Features modern;
+        modern.bufferDeviceAddress = modern.shaderFloat16 = modern.shaderBufferInt64Atomics = cacheSupported;
+        modern.timelineSemaphore = hasReflex;
+        vk::PhysicalDeviceFeatures core;
+        core.shaderInt64 = cacheSupported;
+        core.shaderStorageImageExtendedFormats = cacheFeatures.get<vk::PhysicalDeviceFeatures2>().features.shaderStorageImageExtendedFormats;
+        rrFormatsSupported = core.shaderStorageImageExtendedFormats;
+        vk::PhysicalDevicePresentIdFeaturesKHR idFeature(true);
+        modern.pNext = &narrow;
+        if (hasReflex) narrow.pNext = &idFeature;
+        if (hasReflex)
+        {
+            devExts.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+            devExts.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+        }
+#ifdef PRTX_DLSS
+        auto deviceExtensions = physical.enumerateDeviceExtensionProperties();
+        ngxExtensions = ngxExtensions && physical.getProperties().vendorID == 0x10de &&
+            Dlss::extensions(*instance,physical,devExts,deviceExtensions);
+#endif
+        auto create = vk::DeviceCreateInfo({}, qi, {}, devExts);
+        create.pNext = &modern;
+        create.pEnabledFeatures = &core;
+        device = physical.createDeviceUnique(create);
+        if (hasReflex)
+        {
+            vk::SemaphoreTypeCreateInfo type(vk::SemaphoreType::eTimeline);
+            sleepSemaphore = device->createSemaphoreUnique(vk::SemaphoreCreateInfo({}, &type));
+            setSleepMode = reinterpret_cast<PFN_vkSetLatencySleepModeNV>(device->getProcAddr("vkSetLatencySleepModeNV"));
+            latencySleep = reinterpret_cast<PFN_vkLatencySleepNV>(device->getProcAddr("vkLatencySleepNV"));
+            setMarker = reinterpret_cast<PFN_vkSetLatencyMarkerNV>(device->getProcAddr("vkSetLatencyMarkerNV"));
+            hasReflex = setSleepMode && latencySleep && setMarker;
+        }
 
         Resources::device = *device;
         if (hasFseExt)
@@ -166,6 +236,9 @@ struct Renderer::State : Resources
         loadAtlas();
         tracer = std::make_unique<TraceRenderer>(*this, *atlas.view, *sampler,
             [this](auto record) { transfer(record); });
+#ifdef PRTX_DLSS
+        if (ngxExtensions && rrFormatsSupported) tracer->dlss.init(*instance,*this);
+#endif
     }
 
     ~State()
@@ -294,8 +367,54 @@ void Renderer::State::rebuildRaster() {
     rasterDirty = false;
 }
 
-bool Renderer::draw(Camera const &camera, bool measure) { return s->draw(camera, measure, settings); }
+bool Renderer::draw(Camera const &camera, bool measure) {
+    auto submitted=s->draw(camera,measure,settings);
+    if (settings.nvidia.rayReconstruction && !supportsReconstruction()) settings.nvidia.rayReconstruction=false;
+    return submitted;
+}
 double Renderer::cpuMilliseconds() const { return s->cpuMs; }
+bool Renderer::supportsReconstruction() const {
+#ifdef PRTX_DLSS
+    return s->tracer->dlss.available;
+#else
+    return false;
+#endif
+}
+bool Renderer::supportsSharc() const { return s->cacheSupported; }
+bool Renderer::supportsReflex() const { return s->hasReflex; }
+void Renderer::paceInput()
+{
+    if (!s->hasReflex || !s->swap) return;
+    auto chain = *s->swap->chain;
+    if (settings.nvidia.reflex != s->swap->reflexEnabled)
+    {
+        VkLatencySleepModeInfoNV mode{VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV};
+        mode.lowLatencyMode = settings.nvidia.reflex;
+        if (s->setSleepMode(*s->device, chain, &mode) != VK_SUCCESS)
+        {
+            settings.nvidia.reflex = false;
+            return;
+        }
+        s->swap->reflexEnabled = settings.nvidia.reflex;
+    }
+    if (!settings.nvidia.reflex) return;
+    s->latencyFrame = std::max(s->latencyFrame, s->presentId) + 1;
+    VkLatencySleepInfoNV sleep{VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV};
+    sleep.signalSemaphore = *s->sleepSemaphore;
+    sleep.value = ++s->sleepValue;
+    if (s->latencySleep(*s->device, chain, &sleep) == VK_SUCCESS)
+    {
+        auto wait = vk::SemaphoreWaitInfo({}, 1, &*s->sleepSemaphore, &s->sleepValue);
+        if (s->device->waitSemaphores(wait, UINT64_MAX) != vk::Result::eSuccess)
+            throw std::runtime_error("Reflex pacing wait failed.");
+        s->mark(VK_LATENCY_MARKER_SIMULATION_START_NV);
+        s->mark(VK_LATENCY_MARKER_INPUT_SAMPLE_NV);
+    }
+    else {
+        s->setSleepMode(*s->device,chain,nullptr);
+        s->swap->reflexEnabled = settings.nvidia.reflex = false;
+    }
+}
 double Renderer::gpuMilliseconds() const { return s->gpuMs; }
 const std::string &Renderer::adapterName() const { return s->gpuName; }
 
@@ -429,6 +548,8 @@ void Renderer::State::rebuild(vk::Extent2D size)
     ci.presentMode    = mailbox ? vk::PresentModeKHR::eMailbox : vk::PresentModeKHR::eFifo;
     ci.clipped        = true;
     if (fse)  ci.pNext = &fseInfo;
+    vk::SwapchainLatencyCreateInfoNV latencyCreate(true, ci.pNext);
+    if (hasReflex) ci.pNext = &latencyCreate;
     if (swap) ci.oldSwapchain = *swap->chain;
     next->chain = device->createSwapchainKHRUnique(ci);
 
@@ -488,6 +609,8 @@ bool Renderer::State::draw(Camera const &cam, bool measure, const TraceSettings 
         throw std::runtime_error("Could not acquire a swapchain image.");
     auto cpuStart = std::chrono::steady_clock::now();
 
+    latencyFrame = std::max(latencyFrame, presentId + 1);
+    mark(VK_LATENCY_MARKER_SIMULATION_END_NV);
     auto &target = swap->targets[image];
     auto  c      = *frame.cmd;
     c.reset();
@@ -576,11 +699,18 @@ bool Renderer::State::draw(Camera const &cam, bool measure, const TraceSettings 
     vk::PipelineStageFlags acquireStage=vk::PipelineStageFlagBits::eColorAttachmentOutput;
     submit.setWaitSemaphores(*frame.acquired).setWaitDstStageMask(acquireStage)
           .setCommandBuffers(c).setSignalSemaphores(*target.presented);
+    mark(VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
     queue.submit(submit, *frame.fence);
+    mark(VK_LATENCY_MARKER_RENDERSUBMIT_END_NV);
 
     cpuMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-cpuStart).count();
     vk::PresentInfoKHR present(*target.presented, *swap->chain, image);
+    presentId = latencyFrame;
+    vk::PresentIdKHR id(1, &presentId);
+    if (hasReflex) present.pNext = &id;
+    mark(VK_LATENCY_MARKER_PRESENT_START_NV);
     auto result = queue.presentKHR(&present);
+    mark(VK_LATENCY_MARKER_PRESENT_END_NV);
     if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR ||
         result == vk::Result::eErrorFullScreenExclusiveModeLostEXT ||
         acquired == vk::Result::eSuboptimalKHR)

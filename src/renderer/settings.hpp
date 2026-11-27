@@ -72,6 +72,10 @@ inline constexpr std::array<Control, ParameterCount> controls{{{L"Path tracing",
                                                                {L"Denoise", 0, 1, 1, 0}}};
 struct TraceSettings
 {
+    struct
+    {
+        bool rayReconstruction{}, rtxdi{}, sharc{}, reflex{};
+    } nvidia;
     std::array<int, ParameterCount> value{};
     TraceSettings()
     {

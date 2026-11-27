@@ -8,6 +8,21 @@ namespace
 constexpr uint32_t traceCode[] =
 #include "trace.comp.inc"
     ;
+#ifdef PRTX_SHARC
+constexpr uint32_t updateCode[] =
+#include "cache_update.inc"
+;
+constexpr uint32_t resolveCode[] =
+#include "cache_resolve.inc"
+;
+constexpr uint32_t queryCode[] =
+#include "cache_query.inc"
+;
+#endif
+struct CacheAddresses { uint64_t keys, accumulated, resolved; uint32_t capacity, padding{}; };
+constexpr uint32_t rrCode[] =
+#include "reconstruct.comp.inc"
+;
 constexpr uint32_t filterCode[] =
 #include "filter.comp.inc"
     ;
@@ -87,16 +102,21 @@ TraceRenderer::TraceRenderer(Resources &r, vk::ImageView atlasView, vk::Sampler 
     traceSet =
         setLayout(device,
                   {Type::eUniformBuffer, storage, storage, storage, sampled, sampled, sampled, sampled,
-                   Type::eStorageImage, Type::eStorageImage, Type::eStorageImage, sampled, Type::eStorageImage},
+                   Type::eStorageImage, Type::eStorageImage, Type::eStorageImage, sampled, Type::eStorageImage, sampled, Type::eStorageImage},
                   cs);
     filterSet = setLayout(
         device,
         {sampled, sampled, sampled, sampled, Type::eStorageImage, sampled, Type::eStorageImage, sampled}, cs);
     presentSet = setLayout(device, {sampled, sampled, sampled}, vk::ShaderStageFlagBits::eFragment);
-    traceLayout = device.createPipelineLayoutUnique(vk::PipelineLayoutCreateInfo({}, *traceSet));
+    vk::PushConstantRange cachePush(cs, 0, sizeof(CacheAddresses));
+    traceLayout = device.createPipelineLayoutUnique(vk::PipelineLayoutCreateInfo({}, *traceSet, cachePush));
     vk::PushConstantRange filterPush(cs, 0, sizeof(FilterParams));
     filterLayout = device.createPipelineLayoutUnique(vk::PipelineLayoutCreateInfo({}, *filterSet, filterPush));
-    presentLayout = device.createPipelineLayoutUnique(vk::PipelineLayoutCreateInfo({}, *presentSet));
+    vk::PushConstantRange displayPush(vk::ShaderStageFlagBits::eFragment,0,sizeof(int));
+    presentLayout = device.createPipelineLayoutUnique(vk::PipelineLayoutCreateInfo({}, *presentSet, displayPush));
+    rrSet = setLayout(device,{Type::eUniformBuffer,sampled,sampled,sampled,sampled,Type::eStorageImage,
+        Type::eStorageImage,Type::eStorageImage,Type::eStorageImage,Type::eStorageImage,Type::eStorageImage,storage},cs);
+    rrLayout = device.createPipelineLayoutUnique(vk::PipelineLayoutCreateInfo({},*rrSet));
     auto make = [&](auto &code, vk::PipelineLayout layout, vk::PipelineCreateFlags flags)
     {
         auto shader = module(device, code);
@@ -106,6 +126,17 @@ TraceRenderer::TraceRenderer(Resources &r, vk::ImageView atlasView, vk::Sampler 
             .value;
     };
     tracePipe = make(traceCode, *traceLayout, vk::PipelineCreateFlagBits::eDispatchBase);
+#ifdef PRTX_SHARC
+    if (gpu.cacheSupported)
+    {
+        cacheUpdate = make(updateCode, *traceLayout, {});
+        cacheResolve = make(resolveCode, *traceLayout, {});
+        cacheQuery = make(queryCode, *traceLayout, vk::PipelineCreateFlagBits::eDispatchBase);
+    }
+#else
+    gpu.cacheSupported = false;
+#endif
+    if (gpu.rrFormatsSupported) rrPipe = make(rrCode,*rrLayout,{});
     filterPipe = make(filterCode, *filterLayout, {});
     for (auto &u : uniforms)
         u.reserve(gpu, sizeof(Params), vk::BufferUsageFlagBits::eUniformBuffer);
@@ -209,20 +240,20 @@ void TraceRenderer::presentation(vk::RenderPass pass)
             .value;
 }
 
-void TraceRenderer::resize(vk::Extent2D size)
+void TraceRenderer::resize(vk::Extent2D size, bool reservoirs)
 {
-    auto make = [&](vk::Format format)
+    auto make = [&](vk::Format format, vk::Extent2D imageSize)
     {
-        return gpu.texture(size, format, vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage,
+        return gpu.texture(imageSize, format, vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage,
                            vk::ImageAspectFlagBits::eColor);
     };
 
     if (extent.width)
         device.waitIdle();
     std::vector<vk::ImageMemoryBarrier> barriers;
-    auto init = [&](Texture &tex, vk::Format format)
+    auto init = [&](Texture &tex, vk::Format format, bool dummy = false)
     {
-        auto fresh = make(format);
+        auto fresh = make(format, dummy ? vk::Extent2D(1,1) : size);
         std::swap(tex, fresh);
         barriers.emplace_back(vk::AccessFlags{}, read | write, vk::ImageLayout::eUndefined, general,
                               VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, *tex.image,
@@ -230,6 +261,7 @@ void TraceRenderer::resize(vk::Extent2D size)
     };
     for (auto &film : films)
     {
+        init(film.emitter, vk::Format::eR32G32B32A32Uint, !reservoirs);
         init(film.color, vk::Format::eR32G32B32A32Sfloat);
         init(film.specular, vk::Format::eR32G32B32A32Sfloat);
         init(film.geometry, vk::Format::eR32G32B32A32Sfloat);
@@ -241,15 +273,50 @@ void TraceRenderer::resize(vk::Extent2D size)
         init(t, vk::Format::eR16G16B16A16Sfloat);
     submit([&](vk::CommandBuffer cmd)
            { cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe, compute, {}, {}, {}, barriers); });
+    reconstructionSize = vk::Extent2D{};
     extent = size;
+    fullReservoirs = reservoirs;
     valid = false;
     setsDirty = true;
+}
+void TraceRenderer::resizeReconstruction(vk::Extent2D display)
+{
+    device.waitIdle();
+#ifdef PRTX_DLSS
+    dlss.release();
+#endif
+    std::vector<vk::ImageMemoryBarrier> barriers;
+    auto init = [&](Texture& t,vk::Extent2D size,vk::Format format) {
+        auto fresh = gpu.texture(size,format,vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+                                 vk::ImageAspectFlagBits::eColor);
+        std::swap(t,fresh);
+        barriers.emplace_back(vk::AccessFlags{}, read | write, vk::ImageLayout::eUndefined,general,
+            VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,*t.image,
+            vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor,0,1,0,1));
+    };
+    for (size_t i=0; i<rrGuides.size(); ++i)
+        init(rrGuides[i],extent,i==3 ? vk::Format::eR32Sfloat : (i==4 ? vk::Format::eR16G16Sfloat : vk::Format::eR16G16B16A16Sfloat));
+    init(rrExposure,vk::Extent2D(1,1),vk::Format::eR32Sfloat);
+    init(rrOutput,display,vk::Format::eR16G16B16A16Sfloat);
+    submit([&](vk::CommandBuffer cmd){
+        for (auto& barrier : barriers) barrier.dstAccessMask |= vk::AccessFlagBits::eTransferWrite;
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe,compute | vk::PipelineStageFlagBits::eTransfer,{}, {},{},barriers);
+        vk::ImageSubresourceRange range(vk::ImageAspectFlagBits::eColor,0,1,0,1);
+        cmd.clearColorImage(*rrExposure.image,general,vk::ClearColorValue(std::array<float,4>{1,1,1,1}),range);
+        dependency(cmd,vk::PipelineStageFlagBits::eTransfer,compute,vk::AccessFlagBits::eTransferWrite,read);
+#ifdef PRTX_DLSS
+        dlss.create(cmd,extent,display);
+#endif
+    });
+    reconstructionSize=display;
+    valid=false;
+    setsDirty=true;
 }
 void TraceRenderer::bind()
 {
     vk::DescriptorPoolSize sizes[] = {
-        {Type::eUniformBuffer, 2}, {storage, 6}, {sampled, 46}, {Type::eStorageImage, 16}};
-    pool = device.createDescriptorPoolUnique(vk::DescriptorPoolCreateInfo({}, 10, sizes));
+        {Type::eUniformBuffer, 4}, {storage, 8}, {sampled, 60}, {Type::eStorageImage, 30}};
+    pool = device.createDescriptorPoolUnique(vk::DescriptorPoolCreateInfo({}, 13, sizes));
     auto allocate = [&](vk::DescriptorSetLayout layout)
     { return device.allocateDescriptorSets(vk::DescriptorSetAllocateInfo(*pool, layout))[0]; };
     auto buffer = [&](vk::DescriptorSet set, int n, vk::Buffer b, Type type)
@@ -266,6 +333,21 @@ void TraceRenderer::bind()
     for (int i = 0; i < 2; ++i)
     {
         auto &f = films[i], &old = films[1 - i];
+        if (reconstructionSize.width)
+        {
+            auto rr=rrPrepare[i]=allocate(*rrSet);
+            buffer(rr,0,*uniforms[i].buffer.handle,Type::eUniformBuffer);
+            image(rr,1,*f.color.view,sampled);
+            image(rr,2,*f.specular.view,sampled);
+            image(rr,3,*f.geometry.view,sampled);
+            image(rr,4,*f.guide.view,sampled);
+            for (int j=0; j<6; ++j) image(rr,5+j,*rrGuides[j].view,Type::eStorageImage);
+            buffer(rr,11,*materials.buffer.handle,storage);
+            if (i==0) {
+                rrPresent=allocate(*presentSet);
+                for (int j=0; j<3; ++j) image(rrPresent,j,*rrOutput.view,sampled);
+            }
+        }
         f.trace = allocate(*traceSet);
         buffer(f.trace, 0, *uniforms[i].buffer.handle, Type::eUniformBuffer);
         buffer(f.trace, 1, *grid.buffer.handle, storage);
@@ -280,6 +362,8 @@ void TraceRenderer::bind()
         image(f.trace, 10, *f.guide.view, Type::eStorageImage);
         image(f.trace, 11, *old.specular.view, sampled);
         image(f.trace, 12, *f.specular.view, Type::eStorageImage);
+        image(f.trace, 13, *old.emitter.view, sampled);
+        image(f.trace, 14, *f.emitter.view, Type::eStorageImage);
         for (int j = 0; j < 2; ++j)
         {
             auto set = f.filter[j] = allocate(*filterSet);
@@ -304,11 +388,16 @@ void TraceRenderer::record(vk::CommandBuffer cmd, vk::Extent2D display, const Ca
 {
     vk::Extent2D size(std::max(1u, display.width * s[Scale] / 100),
                       std::max(1u, display.height * s[Scale] / 100));
-    if (extent != size)
-        resize(size);
+    if (extent != size || fullReservoirs != s.nvidia.rtxdi)
+        resize(size,s.nvidia.rtxdi);
+    bool useRR=false;
+#ifdef PRTX_DLSS
+    useRR=s.nvidia.rayReconstruction && dlss.available;
+    if (useRR && reconstructionSize!=display) resizeReconstruction(display);
+#endif
     if (setsDirty)
         bind();
-    valid = valid && last.value == s.value;
+    valid = valid && last.value == s.value && last.nvidia.rtxdi == s.nvidia.rtxdi && last.nvidia.rayReconstruction == s.nvidia.rayReconstruction && last.nvidia.sharc == s.nvidia.sharc;
     Params p{};
     p.camera = pose(cam);
     p.previous = pose(previous);
@@ -316,10 +405,15 @@ void TraceRenderer::record(vk::CommandBuffer cmd, vk::Extent2D display, const Ca
     p.limits = {s[Spp], s[Bounces], s[Steps], s[Distance]};
     p.budgets = {s[Diffuse], s[Specular], s[Transmission], int(scene.lights.size())};
     int flags = s[Roulette] | (s[Mis] << 1) | (s[Adaptive] << 2) | (s[GI] << 3) | (s[Soft] << 4) |
-                (s[Contact] << 5) | (s[SampleLights] << 6);
+                (s[Contact] << 5) | (s[SampleLights] << 6) | (int(s.nvidia.rtxdi) << 7);
     p.sampling = {s[DirectSamples], s[LightSamples], flags, int(valid)};
     bool still = cam.pitch == previous.pitch && std::memcmp(&p.camera, &p.previous, sizeof(F4)) == 0;
-    p.sequence = {sequence++, uint32_t(still), 0, 0};
+    // One subpixel camera offset per frame keeps guides aligned with the noisy input.
+    constexpr float offsets[8][2]={{0,-.166667f},{-.25f,.166667f},{.25f,-.388889f},{-.375f,-.055556f},
+        {.125f,.277778f},{-.125f,-.277778f},{.375f,.055556f},{-.4375f,.388889f}};
+    auto& jitter=offsets[sequence%8];
+    if (useRR) p.sampling[2] |= 256;
+    p.sequence = {sequence++, uint32_t(still),std::bit_cast<uint32_t>(jitter[0]),std::bit_cast<uint32_t>(jitter[1])};
     constexpr float rad = std::numbers::pi_v<float> / 180;
     float e = s[Elevation] * rad, a = s[Azimuth] * rad;
     p.direction = {std::cos(e) * std::sin(a), std::sin(e), std::cos(e) * std::cos(a), 0};
@@ -337,7 +431,32 @@ void TraceRenderer::record(vk::CommandBuffer cmd, vk::Extent2D display, const Ca
         cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout, 0, set, {});
         cmd.dispatch((size.width + 7) / 8, (size.height + 7) / 8, 1);
     };
-    cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *tracePipe);
+    bool useCache = s.nvidia.sharc && bool(cacheQuery);
+    if (useCache)
+    {
+        constexpr uint32_t capacity = 1u << 18;
+        if (!cacheBuffer.handle)
+            cacheBuffer = gpu.buffer(capacity * 40, vk::BufferUsageFlagBits::eStorageBuffer |
+                vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+                vk::MemoryPropertyFlagBits::eDeviceLocal);
+        if (!valid)
+        {
+            dependency(cmd, compute, vk::PipelineStageFlagBits::eTransfer, read | write, vk::AccessFlagBits::eTransferWrite);
+            cmd.fillBuffer(*cacheBuffer.handle, 0, VK_WHOLE_SIZE, 0);
+            dependency(cmd, vk::PipelineStageFlagBits::eTransfer, compute, vk::AccessFlagBits::eTransferWrite, read | write);
+        }
+        auto address = device.getBufferAddress({*cacheBuffer.handle});
+        CacheAddresses pc{address, address + capacity * 8, address + capacity * 24, capacity};
+        cmd.pushConstants(*traceLayout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
+        cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *traceLayout, 0, film.trace, {});
+        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *cacheUpdate);
+        cmd.dispatch((size.width+39)/40, (size.height+39)/40, 1);
+        dependency(cmd, compute, compute, write, read | write);
+        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *cacheResolve);
+        cmd.dispatch(capacity/64, 1, 1);
+        dependency(cmd, compute, compute, write, read);
+    }
+    cmd.bindPipeline(vk::PipelineBindPoint::eCompute, useCache ? *cacheQuery : *tracePipe);
     cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *traceLayout, 0, film.trace, {});
     uint32_t groupsX = (size.width + 7) / 8, groupsY = (size.height + 7) / 8;
     uint32_t raysPerGroup =
@@ -347,7 +466,17 @@ void TraceRenderer::record(vk::CommandBuffer cmd, vk::Extent2D display, const Ca
     for (uint32_t y = 0; y < groupsY; y += tileY)
         for (uint32_t x = 0; x < groupsX; x += tileX)
             cmd.dispatchBase(x, y, 0, std::min(tileX, groupsX - x), std::min(tileY, groupsY - y), 1);
-    if (s[Denoise])
+    reconstructed=false;
+#ifdef PRTX_DLSS
+    if (useRR)
+    {
+        dependency(cmd,compute,compute,write,read | write);
+        dispatch(*rrPipe,*rrLayout,rrPrepare[frame]);
+        dependency(cmd,compute,compute,write,read | write);
+        reconstructed=dlss.evaluate(cmd,size,display,rrGuides,rrExposure,rrOutput,cam,jitter[0],jitter[1],!valid);
+    }
+#endif
+    if (s[Denoise] && !reconstructed)
         for (int i = 0; i < 2; ++i)
         {
             dependency(cmd, compute, compute, write, read);
@@ -365,7 +494,9 @@ void TraceRenderer::display(vk::CommandBuffer cmd, vk::Extent2D size, unsigned f
     cmd.setViewport(0, vk::Viewport(0, 0, float(size.width), float(size.height), 0, 1));
     cmd.setScissor(0, vk::Rect2D({0, 0}, size));
     cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, *presentPipe);
-    cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *presentLayout, 0, films[frame].present[denoise],
+    cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *presentLayout, 0, reconstructed ? rrPresent : films[frame].present[denoise],
                            {});
+    int rr=int(reconstructed);
+    cmd.pushConstants(*presentLayout,vk::ShaderStageFlagBits::eFragment,0,sizeof(rr),&rr);
     cmd.draw(3, 1, 0, 0);
 }

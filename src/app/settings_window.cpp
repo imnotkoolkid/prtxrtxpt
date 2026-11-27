@@ -8,6 +8,11 @@
 namespace
 {
 constexpr int Group = 11, Preset = 12, List = 13, Slider = 14, Number = 15, Action = 16;
+constexpr int NvidiaGroup = 2;
+constexpr int NvidiaOptionBase = 20;
+constexpr auto nvidiaPreferences = std::array{
+    &decltype(TraceSettings::nvidia)::rayReconstruction, &decltype(TraceSettings::nvidia)::rtxdi,
+    &decltype(TraceSettings::nvidia)::sharc, &decltype(TraceSettings::nvidia)::reflex};
 bool colorControl(Parameter p) { return p == SunTint || p == SkyTint || p == EmissionTint; }
 std::wstring formatted(Parameter p, int v)
 {
@@ -62,9 +67,12 @@ void SettingsWindow::layout()
     RECT r{};
     GetClientRect(window, &r);
     int width = r.right, half = width / 2, bottom = r.bottom;
-    move(group, 12, 12, half - 18, 200);
-    move(preset, half + 3, 12, half - 15, 200);
-    move(list, 12, 48, width - 24, std::max(50, bottom - 155));
+    move(group, 12, 8, width - 24, 28);
+    move(preset, 12, 44, half, 200);
+    move(list, 12, 78, width - 24, std::max(50, bottom - 185));
+    for (size_t i = 0; i < nvidiaOptions.size(); ++i)
+        move(nvidiaOptions[i], 16, 48 + int(i) * 32, width - 32, 26);
+    move(nvidiaStatus, 16, 184, width - 32, 64);
     move(label, 12, bottom - 97, width - 24, 23);
     move(slider, 8, bottom - 68, width - 126, 35);
     move(number, width - 112, bottom - 68, 98, 26);
@@ -72,7 +80,30 @@ void SettingsWindow::layout()
 }
 void SettingsWindow::populate()
 {
-    const int category = int(SendMessage(group, CB_GETCURSEL, 0, 0));
+    const int category = TabCtrl_GetCurSel(group);
+    bool nvidia = category == NvidiaGroup;
+#ifdef PRTX_RTXDI
+    constexpr bool hasRtxdi = true;
+#else
+    constexpr bool hasRtxdi = false;
+#endif
+    const bool supported[] = {renderer->supportsReconstruction(), hasRtxdi, renderer->supportsSharc(), renderer->supportsReflex()};
+    for (size_t i = 0; i < nvidiaOptions.size(); ++i)
+    {
+        EnableWindow(nvidiaOptions[i],supported[i]);
+        SendMessage(nvidiaOptions[i], BM_SETCHECK,
+                    renderer->settings.nvidia.*nvidiaPreferences[i] ? BST_CHECKED : BST_UNCHECKED, 0);
+        ShowWindow(nvidiaOptions[i], nvidia ? SW_SHOW : SW_HIDE);
+    }
+    ShowWindow(nvidiaStatus, nvidia ? SW_SHOW : SW_HIDE);
+    for (HWND h : {preset, list, label})
+        ShowWindow(h, nvidia ? SW_HIDE : SW_SHOW);
+    if (nvidia)
+    {
+        for (HWND h : {slider, number, action})
+            ShowWindow(h, SW_HIDE);
+        return;
+    }
     SendMessage(list, LB_RESETCONTENT, 0, 0);
     for (int i = 0; i < ParameterCount; ++i)
         if (controls[i].group == category)
@@ -131,10 +162,19 @@ LRESULT SettingsWindow::message(UINT msg, WPARAM w, LPARAM l)
             SendMessage(h, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
             return h;
         };
-        group = control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, Group);
-        for (auto s : {L"Tracing and sampling", L"Lighting"})
-            SendMessage(group, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
-        SendMessage(group, CB_SETCURSEL, 0, 0);
+        group = control(WC_TABCONTROL, L"", WS_TABSTOP, Group);
+        for (auto s : {L"Tracing and sampling", L"Lighting", L"NVIDIA"})
+        {
+            TCITEM item{};
+            item.mask = TCIF_TEXT;
+            item.pszText = const_cast<wchar_t *>(s);
+            TabCtrl_InsertItem(group, TabCtrl_GetItemCount(group), &item);
+        }
+        constexpr const wchar_t *names[] = {L"NVIDIA DLSS Ray Reconstruction", L"RTXDI / ReSTIR direct lighting",
+                                            L"SHaRC (Spatial Hash Radiance Cache)", L"NVIDIA Reflex"};
+        for (size_t i = 0; i < nvidiaOptions.size(); ++i)
+            nvidiaOptions[i] = control(L"BUTTON", names[i], BS_AUTOCHECKBOX | WS_TABSTOP, NvidiaOptionBase + int(i));
+        nvidiaStatus = control(L"STATIC", L"ReSTIR samples emissive blocks. SHaRC caches indirect lighting. Unavailable features are grayed out.", 0, 0);
         preset = control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, Preset);
         for (auto s : {L"Quality preset", L"Low", L"Medium", L"High", L"Ultra"})
             SendMessage(preset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
@@ -176,10 +216,14 @@ LRESULT SettingsWindow::message(UINT msg, WPARAM w, LPARAM l)
     if (msg == WM_COMMAND && !refreshing)
     {
         int id = LOWORD(w), event = HIWORD(w);
+        if (id >= NvidiaOptionBase && id < NvidiaOptionBase + int(nvidiaOptions.size()) && event == BN_CLICKED)
+        {
+            auto index = id - NvidiaOptionBase;
+            renderer->settings.nvidia.*nvidiaPreferences[index] =
+                SendMessage(nvidiaOptions[index], BM_GETCHECK, 0, 0) == BST_CHECKED;
+        }
         if (id == IDOK && GetFocus() == number)
             SetFocus(list);
-        if (id == Group && event == CBN_SELCHANGE)
-            populate();
         if (id == Preset && event == CBN_SELCHANGE)
         {
             int i = int(SendMessage(preset, CB_GETCURSEL, 0, 0));
@@ -218,6 +262,12 @@ LRESULT SettingsWindow::message(UINT msg, WPARAM w, LPARAM l)
             else
                 editValue(!v);
         }
+        return 0;
+    }
+    if (msg == WM_NOTIFY && reinterpret_cast<NMHDR *>(l)->hwndFrom == group &&
+        reinterpret_cast<NMHDR *>(l)->code == TCN_SELCHANGE)
+    {
+        populate();
         return 0;
     }
     return DefWindowProc(window, msg, w, l);

@@ -1,5 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#if SHARC_QUERY || SHARC_UPDATE
+#include "cache.glsl"
+#endif
 #include "frame.glsl"
 #include "guide.glsl"
 #include "traversal.glsl"
@@ -24,11 +27,21 @@ float geometryKey(Hit h) {
 }
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = imageSize(color);
+#if SHARC_UPDATE
+    p = p * 5 + ivec2(f.sequence.x % 5u, (f.sequence.x / 5u) % 5u);
+    if (any(greaterThanEqual(p, size))) return;
+    seed = uint(p.x) * 1973u + uint(p.y) * 9277u + f.sequence.x * 26699u + 2317u;
+    vec2 uvUpdate = 2. * (vec2(p) + vec2(random(),random())) / vec2(size) - 1.;
+    vec3 unused;
+    transport(f.camera.xyz, normalize(basis(f.camera.w, f.lens.x) * vec3(uvUpdate.x*f.lens.z,-uvUpdate.y,1)), unused);
+    return;
+#endif
     if (any(greaterThanEqual(p, size)))
         return;
     seed = uint(p.x) * 1973u + uint(p.y) * 9277u + f.sequence.x * 26699u + 911u;
     random();
-    bool valid = f.sampling.w != 0, still = f.sequence.y != 0u;
+    vec2 frameJitter=uintBitsToFloat(f.sequence.zw);
+    bool valid = f.sampling.w != 0 && !enabled(256), still = f.sequence.y != 0u;
     vec4 g = vec4(0), aux = vec4(0);
     if (valid && still && enabled(ADAPT)) {
         vec4 old = texelFetch(oldColor, p, 0), spec = texelFetch(oldSpecular, p, 0);
@@ -37,6 +50,7 @@ void main() {
         vec2 variance = max(vec2(0), exp2(vec2(aux.a, spec.a)) - 1. - y * y);
         float error = dot(sqrt(variance), vec2(1.)) / sqrt(max(1., old.a));
         if (old.a >= 24. && error < .018 * (.1 + y.x + y.y) && random() < .875) {
+            if (enabled(128)) imageStore(nextEmitter, p, texelFetch(previousEmitter, p, 0));
             imageStore(color, p, old);
             imageStore(guide, p, aux);
             imageStore(specular, p, spec);
@@ -51,7 +65,7 @@ void main() {
         g = texelFetch(oldGeometry, p, 0);
         aux.rgb = texelFetch(oldGuide, p, 0).rgb;
     } else {
-        vec2 uv = 2. * (vec2(p) + .5) / vec2(size) - 1.;
+        vec2 uv = 2. * (vec2(p) + .5 + (enabled(256) ? frameJitter : vec2(0))) / vec2(size) - 1.;
         vec3 d = normalize(cam * vec3(uv.x * f.lens.z, -uv.y, 1));
         Hit hit = trace(f.camera.xyz, d, false);
         g = hit.id != 0u ? vec4(f.camera.xyz + hit.t * d, geometryKey(hit)) : vec4(d, hit.t > 0. ? 0. : -1.);
@@ -60,7 +74,7 @@ void main() {
     vec3 diffuse = vec3(0), gloss = vec3(0);
     vec2 moments = vec2(0);
     for (int i = 0; i < f.limits.x; ++i) {
-        vec2 jitter = vec2(random(), random());
+        vec2 jitter = enabled(256) ? .5 + frameJitter : vec2(random(), random());
         vec2 uv = 2. * (vec2(p) + jitter) / vec2(size) - 1.;
         vec3 d = normalize(cam * vec3(uv.x * f.lens.z, -uv.y, 1));
         vec3 spec;
@@ -102,6 +116,7 @@ void main() {
             }
         }
     }
+    if (enabled(128)) imageStore(nextEmitter, p, emitterReservoir);
     imageStore(color, p, vec4(diffuse, samples));
     imageStore(geometry, p, g);
     imageStore(guide, p, vec4(aux.rgb, log2(1. + moments.x)));

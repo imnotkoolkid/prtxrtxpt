@@ -1,0 +1,40 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "frame.glsl"
+#include "guide.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=1) uniform sampler2D diffuseInput;
+layout(binding=2) uniform sampler2D specInput;
+layout(binding=3) uniform sampler2D geometry;
+layout(binding=4) uniform sampler2D albedo;
+layout(binding=5,rgba16f) uniform writeonly image2D color;
+layout(binding=6,rgba16f) uniform writeonly image2D specAlbedo;
+layout(binding=7,rgba16f) uniform writeonly image2D normalRoughness;
+layout(binding=8,r32f) uniform writeonly image2D depth;
+layout(binding=9,rg16f) uniform writeonly image2D motion;
+layout(binding=10,rgba16f) uniform writeonly image2D diffuseAlbedo;
+struct Material { ivec4 block; vec4 optics, emission, absorption; };
+layout(binding=11,std430) readonly buffer Materials { Material palette[]; };
+void main(){
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy), size=imageSize(color);
+    if(any(greaterThanEqual(p,size))) return;
+    vec4 g=texelFetch(geometry,p,0);
+    bool hit=g.w>0.;
+    vec3 a=texelFetch(albedo,p,0).rgb;
+    vec4 optics=palette[uint(max(g.w,0.))>>7u].optics;
+    vec3 diff=hit ? a*(1.-optics.y)*(1.-optics.w) : vec3(0.);
+    float dielectric=pow((optics.z-1.)/max(.001,optics.z+1.),2.);
+    vec3 spec=hit ? mix(vec3(dielectric),a,optics.y) : vec3(0.);
+    vec3 v=transpose(basis(f.camera.w,f.lens.x))*(hit ? g.xyz-f.camera.xyz : g.xyz);
+    vec3 old=transpose(basis(f.previous.w,f.lens.y))*(hit ? g.xyz-f.previous.xyz : g.xyz);
+    vec2 velocity=vec2(0);
+    if(old.z>0. && v.z>0.)
+        velocity=.5*vec2(size)*vec2(1./f.lens.z,-1.)*(old.xy/old.z-v.xy/v.z);
+    vec3 hdr=texelFetch(diffuseInput,p,0).rgb+texelFetch(specInput,p,0).rgb;
+    imageStore(color,p,vec4(min(hdr,vec3(65504)),1));
+    imageStore(specAlbedo,p,vec4(spec,1));
+    imageStore(diffuseAlbedo,p,vec4(diff,1));
+    imageStore(normalRoughness,p,vec4(hit ? guideNormal(g.w) : vec3(0),hit ? optics.x : 1.));
+    imageStore(depth,p,vec4(hit ? v.z : 65504.));
+    imageStore(motion,p,vec4(clamp(velocity,-65504.,65504.),0,0));
+}

@@ -10,6 +10,8 @@ class SettingsWindow
   private:
     Renderer *renderer{};
     HWND group{}, preset{}, list{}, slider{}, number{}, action{}, label{};
+    std::array<HWND, 4> nvidiaOptions{};
+    HWND nvidiaStatus{};
     bool refreshing{};
     Parameter selected = Enabled;
     static LRESULT CALLBACK proc(HWND, UINT, WPARAM, LPARAM);

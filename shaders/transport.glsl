@@ -131,6 +131,51 @@ vec3 directResponse(Bsdf full, Bsdf continuation, vec3 wi, float density, vec3 l
     gloss += light * spec;
     return light * allLobes;
 }
+layout(binding = 13) uniform usampler2D previousEmitter;
+layout(rgba32ui, binding = 14) uniform writeonly uimage2D nextEmitter;
+uvec4 emitterReservoir = uvec4(0);
+
+#ifdef PRTX_RTXDI
+#define RTXDI_GLSL 1
+#include "Rtxdi/DI/Reservoir.hlsli"
+float emitterTarget(uint index, vec3 p, vec3 n) {
+    uint packed = lights[index];
+    vec3 offset = vec3(packed >> 16, (packed >> 8) & 255u, packed & 255u) + .5 - p;
+    float d2 = max(dot(offset, offset), .001);
+    return (.01 + max(dot(n, offset * inversesqrt(d2)), 0.)) / max(.75, d2);
+}
+
+// ReSTIR DI for voxel emitters. W is relative to the uniform-emitter estimator
+// used by the existing cap sampler. Visibility is evaluated on the final sample.
+uint resampleEmitter(vec3 p, vec3 n, out float correction) {
+    uint count = uint(f.budgets.w);
+    RTXDI_DIReservoir reservoir = RTXDI_EmptyDIReservoir();
+    for (int k = 0; k < 4; ++k) {
+        uint i = min(uint(random() * count), count - 1u);
+        RTXDI_StreamSample(reservoir, i, vec2(0), random(), emitterTarget(i, p, n), float(count));
+    }
+    if (emitterReservoir.x == 0u && f.sampling.w != 0) {
+        vec3 view = transpose(basis(f.previous.w, f.lens.y)) * (p - f.previous.xyz);
+        vec2 uv = .5 + .5 * vec2(view.x / f.lens.z, -view.y) / max(view.z, .00001);
+        if (view.z > 0. && all(greaterThanEqual(uv, vec2(0))) && all(lessThan(uv, vec2(1)))) {
+            uvec4 old = texelFetch(previousEmitter, ivec2(uv * textureSize(previousEmitter, 0)), 0);
+            if (old.x > 0u && old.x <= count) {
+                RTXDI_DIReservoir previous = RTXDI_EmptyDIReservoir();
+                previous.lightData = (old.x - 1u) | RTXDI_DIReservoir_LightValidBit;
+                previous.M = float(min(old.y, 20u));
+                previous.weightSum = uintBitsToFloat(old.z);
+                RTXDI_CombineDIReservoirs(reservoir, previous, random(), emitterTarget(old.x - 1u, p, n));
+            }
+        }
+    }
+    RTXDI_FinalizeResampling(reservoir, 1., reservoir.M);
+    uint selected = RTXDI_GetDIReservoirLightIndex(reservoir);
+    correction = reservoir.weightSum / float(count);
+    if (emitterReservoir.x == 0u)
+        emitterReservoir = uvec4(selected + 1u, uint(reservoir.M), floatBitsToUint(reservoir.weightSum), 0u);
+    return selected;
+}
+#endif
 vec3 direct(Bsdf b, Bsdf continuation, vec3 p, out vec3 gloss) {
     vec3 L = vec3(0);
     gloss = vec3(0);
@@ -154,6 +199,13 @@ vec3 direct(Bsdf b, Bsdf continuation, vec3 p, out vec3 gloss) {
         count = f.sampling.y;
         for (int i = 0; i < count; ++i) {
             uint packed = lights[min(int(random() * f.budgets.w), f.budgets.w - 1)];
+            float correction = 1.;
+#ifdef PRTX_RTXDI
+            if (enabled(128)) {
+                uint pick = resampleEmitter(p, b.n, correction);
+                packed = lights[pick];
+            }
+#endif
             ivec3 cell = ivec3(packed >> 16, (packed >> 8) & 255u, packed & 255u);
             vec3 dir;
             float width = lightWidth(p, cell, dir);
@@ -164,7 +216,7 @@ vec3 direct(Bsdf b, Bsdf continuation, vec3 p, out vec3 gloss) {
             if (h.id == 0u || any(notEqual(h.cell, cell)))
                 continue;
             float lightPdf = 1. / (2. * PI * width * f.budgets.w);
-            L += directResponse(b, continuation, wi, count * lightPdf, emission(h) / (count * lightPdf), gloss);
+            L += directResponse(b, continuation, wi, count * lightPdf, correction * emission(h) / (count * lightPdf), gloss);
         }
     }
     return L;
@@ -175,9 +227,19 @@ vec3 transport(vec3 o, vec3 d, out vec3 specular) {
     vec3 L = vec3(0), weight = vec3(1), sigma = vec3(0), previousN = vec3(0);
     float pathPdf = -1.;
     ivec3 used = ivec3(0);
+#if SHARC_UPDATE || SHARC_QUERY
+    SharcParameters cacheParams = cacheParameters(f.camera.xyz);
+#endif
+#if SHARC_UPDATE
+    SharcState pathCache;
+    SharcInit(pathCache);
+#endif
     for (int bounce = 0; bounce <= f.limits.y; ++bounce) {
         Hit h = trace(o, d, false);
         if (h.id == 0u) {
+#if SHARC_UPDATE
+            if (h.t > 0.) SharcUpdateMiss(cacheParams, pathCache, environment(d,pathPdf,previousN));
+#endif
             if (h.t > 0.)
                 L += weight * environment(d, pathPdf, previousN);
             break;
@@ -187,6 +249,21 @@ vec3 transport(vec3 o, vec3 d, out vec3 specular) {
         bool entering = dot(h.n, d) < 0.;
         vec3 n = entering ? h.n : -h.n;
         weight *= exp(-sigma * h.t);
+#if SHARC_UPDATE || SHARC_QUERY
+        SharcHitData cacheHit;
+        cacheHit.positionWorld = p;
+        cacheHit.normalWorld = n;
+#endif
+#if SHARC_QUERY
+        vec3 cached;
+        uint level = HashGridGetLevel(p, cacheParams.hashGridParameters);
+        if (bounce > 0 && m.optics.w == 0. && m.optics.x > .5 &&
+            h.t > HashGridGetVoxelSize(level,cacheParams.hashGridParameters) &&
+            SharcGetCachedRadiance(cacheParams, cacheHit, cached, true)) {
+            L += weight * cached * (bounce == 1 ? f.lens.w : 1.);
+            break;
+        }
+#endif
         if (m.emission.a > 0.) {
             float w = 1.;
             if (enabled(LIGHTS) && pathPdf >= 0. && f.budgets.w > 0) {
@@ -198,8 +275,10 @@ vec3 transport(vec3 o, vec3 d, out vec3 specular) {
         }
         if (bounce == f.limits.y)
             break;
+#if !SHARC_UPDATE
         if (bounce == 1)
             weight *= f.lens.w;
+#endif
         if (m.optics.w == 1. || (m.optics.w > 0. && random() < m.optics.w)) {
             if (bounce == 0) {
                 primary = L;
@@ -237,6 +316,11 @@ vec3 transport(vec3 o, vec3 d, out vec3 specular) {
                 primary = L;
                 specular = directGloss;
             }
+#if SHARC_UPDATE
+            if (!SharcUpdateHit(cacheParams, pathCache, cacheHit, L, random())) break;
+            L = vec3(0);
+            weight = vec3(1);
+#endif
             if (!bs.diffuse && !bs.gloss)
                 break;
             bool glossy;
@@ -260,6 +344,10 @@ vec3 transport(vec3 o, vec3 d, out vec3 specular) {
                 break;
             weight /= survive;
         }
+#if SHARC_UPDATE
+        SharcSetThroughput(pathCache, weight);
+        weight = vec3(1);
+#endif
     }
     specular = clamp(specular + (L - primary) * specRatio, vec3(0), L);
     return L;

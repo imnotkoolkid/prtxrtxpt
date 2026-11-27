@@ -1,0 +1,9 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "cache.glsl"
+#include "frame.glsl"
+layout(local_size_x = 64) in;
+void main() {
+    SharcResolveParameters resolve = SharcResolveParameters(f.previous.xyz,32u,4u,64u,f.sequence.x);
+    SharcResolveEntry(gl_GlobalInvocationID.x,cacheParameters(f.camera.xyz),resolve);
+}

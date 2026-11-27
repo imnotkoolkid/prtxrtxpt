@@ -17,14 +17,18 @@ struct Texture
 
 struct Resources
 {
+    bool cacheSupported{}, rrFormatsSupported{};
     vk::PhysicalDevice physical;
     vk::Device device;
-    vk::UniqueDeviceMemory allocate(vk::MemoryRequirements r, vk::MemoryPropertyFlags flags)
+    vk::UniqueDeviceMemory allocate(vk::MemoryRequirements r, vk::MemoryPropertyFlags flags, bool address = false)
     {
         auto props = physical.getMemoryProperties();
         for (uint32_t i = 0; i < props.memoryTypeCount; ++i)
             if ((r.memoryTypeBits & (1u << i)) && (props.memoryTypes[i].propertyFlags & flags) == flags)
-                return device.allocateMemoryUnique({r.size, i});
+            {
+                vk::MemoryAllocateFlagsInfo info(vk::MemoryAllocateFlagBits::eDeviceAddress);
+                return device.allocateMemoryUnique({r.size, i, address ? &info : nullptr});
+            }
         throw std::runtime_error("No suitable Vulkan memory type.");
     }
 
@@ -32,7 +36,7 @@ struct Resources
     {
         Buffer b;
         b.handle = device.createBufferUnique({{}, bytes, usage});
-        b.memory = allocate(device.getBufferMemoryRequirements(*b.handle), flags);
+        b.memory = allocate(device.getBufferMemoryRequirements(*b.handle), flags, bool(usage & vk::BufferUsageFlagBits::eShaderDeviceAddress));
         device.bindBufferMemory(*b.handle, *b.memory, 0);
         return b;
     }

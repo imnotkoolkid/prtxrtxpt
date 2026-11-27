@@ -40,3 +40,4 @@ The executable will be at `build\Release\prtxrtxpt.exe`.
 | Ultra | 100% | 4 | 12 | 2048 |
 
 The initial settings use 50% resolution, one sample per pixel, five total bounces and four diffuse bounces.
+

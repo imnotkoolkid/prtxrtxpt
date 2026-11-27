@@ -13,6 +13,10 @@ class Renderer
     TraceSettings settings;
     bool draw(Camera const &, bool measure);
     void setFullScreen(bool fullscreen, bool acquire);
+    bool supportsReconstruction() const;
+    bool supportsSharc() const;
+    bool supportsReflex() const;
+    void paceInput();
     double cpuMilliseconds() const;
     double gpuMilliseconds() const;
     const std::string &adapterName() const;

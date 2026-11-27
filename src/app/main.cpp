@@ -411,7 +411,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show)
         app.layout();
         app.renderer = std::make_unique<Renderer>(app.window);
 
-        INITCOMMONCONTROLSEX common{sizeof(common),ICC_BAR_CLASSES};
+        INITCOMMONCONTROLSEX common{sizeof(common),ICC_BAR_CLASSES | ICC_TAB_CLASSES};
         InitCommonControlsEx(&common);
         app.settings.create(app.window,*app.renderer);
         app.overlay=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT,L"STATIC",L"",
@@ -435,6 +435,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show)
         while (!app.quit)
         {
             auto loopStart=Clock::now();
+            if (!IsIconic(app.window) && !IsWindowVisible(app.menu) && loopStart >= nextFrame)
+                app.renderer->paceInput();
             MSG msg;
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
             {
