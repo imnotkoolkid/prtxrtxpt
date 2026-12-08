@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(prtxrtxpt VERSION 1.0 LANGUAGES CXX RC)
+project(prtxrtxpt VERSION 1.0.1 LANGUAGES CXX RC)
 
 if(NOT WIN32 OR NOT MSVC)
   message(FATAL_ERROR "Use Visual Studio with the Windows SDK and C++/WinRT headers.")

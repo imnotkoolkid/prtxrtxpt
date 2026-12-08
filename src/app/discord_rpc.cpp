@@ -176,6 +176,7 @@ std::string buildActivityPayload(const DiscordActivity &a, DWORD pid, uint64_t n
             act += std::format(",\"large_text\":\"{}\"", jsonEscape(a.largeText));
         act.push_back('}');
     }
+    append(R"("buttons":[{"label":"Download","url":"https://github.com/imnotkoolkid/prtxrtxpt/releases/latest"}])");
     act.push_back('}');
 
     return std::format("{{\"cmd\":\"SET_ACTIVITY\",\"args\":{{\"pid\":{},\"activity\":{}}},\"nonce\":\"{}\"}}",
