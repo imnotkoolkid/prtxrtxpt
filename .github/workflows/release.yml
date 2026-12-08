@@ -1,0 +1,71 @@
+name: Windows build and release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          $version = '1.4.363.0'
+          $sdk = "C:\VulkanSDK\$version"
+          $installer = Join-Path $env:RUNNER_TEMP 'vulkan-sdk.exe'
+          $url = "https://sdk.lunarg.com/sdk/download/$version/windows/vulkan_sdk.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          if ((Get-FileHash $installer).Hash -ne '94a82d378f7a5e3e54c9db7d2fb7016af136e14ac0a18dbf0f2f67a36352d141') {
+            throw 'Vulkan SDK installer checksum mismatch.'
+          }
+          $install = Start-Process $installer -ArgumentList "--root $sdk --accept-licenses --default-answer --confirm-command install" -WindowStyle Hidden -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Vulkan SDK installation failed ($($install.ExitCode))." }
+          "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+          "$sdk\Bin" >> $env:GITHUB_PATH
+
+      - name: Build x64 Release
+        run: ./scripts/build.ps1 -Config Release
+
+      - name: Package executable, DLSS runtime and SDK licenses
+        run: |
+          $package = New-Item -ItemType Directory -Path build/package
+          $licenses = New-Item -ItemType Directory -Path "$package/licenses"
+          Copy-Item -LiteralPath 'build/Release/prtxrtxpt.exe','build/Release/nvngx_dlssd.dll' -Destination $package
+          Copy-Item build/nvidia-dlss/LICENSE.txt "$licenses/DLSS.txt"
+          Copy-Item build/nvidia-rtxdi/LICENSE.txt "$licenses/RTXDI.txt"
+          Copy-Item build/nvidia-sharc/License.md "$licenses/SHaRC.md"
+          Compress-Archive -Path "$package/*" -DestinationPath prtxrtxpt-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: prtxrtxpt-windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" prtxrtxpt-windows-x64.zip \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
