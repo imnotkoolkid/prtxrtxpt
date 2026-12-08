@@ -1,15 +1,10 @@
-## Build and run
+# PRTXRTXPT
 
-Install Visual Studio 2022 or Build Tools with **Desktop development with C++**, including the Windows SDK and C++/WinRT. Also install CMake 3.24 or later and the x64 Vulkan 1.3 or newer SDK with `glslc`. Make sure CMake is available on your terminal's PATH.
+PROTOX RTX PATHTRACING is a Windows viewer for protox.io maps with path tracing. View sample map or load one of your own.
 
-Open PowerShell or Command Prompt in the `prtxrtxpt` folder and run:
+> If you have an NVIDIA RTX graphics card, it's **HIGHLY RECOMMENDED** to enable the NVIDIA features available on your card from settings.
 
-```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --config Release --parallel
-```
-
-The executable will be at `build\Release\prtxrtxpt.exe`.
+[DOWNLOAD HERE](https://github.com/imnotkoolkid/prtxrtxpt/releases/latest)
 
 ## Load a map
 
@@ -30,7 +25,7 @@ The executable will be at `build\Release\prtxrtxpt.exe`.
 | Tab | Toggle diagnostics |
 | F11 | Toggle fullscreen |
 
-## Rendering setting Preset
+## Rendering presets
 
 | Quality preset | Internal scale per axis | Samples per pixel per frame | Total bounce limit | Traversal steps |
 | --- | ---: | ---: | ---: | ---: |
@@ -41,14 +36,26 @@ The executable will be at `build\Release\prtxrtxpt.exe`.
 
 The initial settings use 50% resolution, one sample per pixel, five total bounces and four diffuse bounces.
 
+## Edit block roughness
 
-## Editing block's roughness
-
-Open [roughness.png](assets/roughness.png) 
+Paint individual pixels in [roughness.png](assets/roughness.png) to give different parts of the same block different finishes.
 
 | Color value | Final look |
 | --- | --- |
 | Black `#000000` | Smoothest finish, sharp reflections |
 | Dark gray `#555555` | Slightly blurred reflections |
-| Light gray `#AAAAAA` | Standard shiny surface |
-| White `#FFFFFF` | Normal surface |
+| Light gray `#AAAAAA` | Broader reflections |
+| White `#FFFFFF` | Roughest finish |
+
+## Build from source
+
+Install Visual Studio 2022 or Build Tools with **Desktop development with C++**, including the Windows SDK and C++/WinRT. Also install CMake 3.24 or later and the x64 Vulkan 1.3 or newer SDK with `glslc`. Make sure CMake is available on your terminal's PATH.
+
+Open PowerShell or Command Prompt in the `prtxrtxpt` folder and run:
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release --parallel
+```
+
+The executable will be at `build\Release\prtxrtxpt.exe`.
