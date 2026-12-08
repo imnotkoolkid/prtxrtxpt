@@ -23,7 +23,7 @@ float geometryKey(Hit h) {
                 : abs(n.x) > .9 ? (n.x > 0. ? 2u : 3u)
                 : abs(n.z) > .9 ? (n.z > 0. ? 4u : 5u)
                                 : (n.z > 0. ? 6u : 7u);
-    return float(h.id * 128u + uint(round(palette[h.id].optics.x * 15.)) * 8u + face);
+    return float(h.id * 128u + uint(round(h.roughness * 15.)) * 8u + face);
 }
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = imageSize(color);

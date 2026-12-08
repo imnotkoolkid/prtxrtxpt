@@ -41,3 +41,14 @@ The executable will be at `build\Release\prtxrtxpt.exe`.
 
 The initial settings use 50% resolution, one sample per pixel, five total bounces and four diffuse bounces.
 
+
+## Editing block's roughness
+
+Open [roughness.png](assets/roughness.png) 
+
+| Color value | Final look |
+| --- | --- |
+| Black `#000000` | Smoothest finish, sharp reflections |
+| Dark gray `#555555` | Slightly blurred reflections |
+| Light gray `#AAAAAA` | Standard shiny surface |
+| White `#FFFFFF` | Normal surface |

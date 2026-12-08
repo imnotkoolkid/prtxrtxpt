@@ -39,7 +39,7 @@ Bsdf makeBsdf(Hit h, vec3 n, vec3 wo, bool diffuse, bool gloss) {
     vec3 f0 = mix(vec3(pow((m.optics.z - 1.) / (m.optics.z + 1.), 2.)), h.albedo, m.optics.y);
     diffuse = diffuse && m.optics.y < 1.;
     float p = gloss ? (diffuse ? clamp(luminance(schlick(f0, dot(n, wo))), .08, .92) : 1.) : 0.;
-    return Bsdf(n, wo, h.albedo, f0, pow(max(.03, m.optics.x), 4.), m.optics.y, p, diffuse, gloss);
+    return Bsdf(n, wo, h.albedo, f0, pow(max(.03, h.roughness), 4.), m.optics.y, p, diffuse, gloss);
 }
 float smith(float cosTheta, float a2) {
     return 2. * cosTheta / (cosTheta + sqrt(a2 + (1. - a2) * cosTheta * cosTheta));
@@ -257,7 +257,7 @@ vec3 transport(vec3 o, vec3 d, out vec3 specular) {
 #if SHARC_QUERY
         vec3 cached;
         uint level = HashGridGetLevel(p, cacheParams.hashGridParameters);
-        if (bounce > 0 && m.optics.w == 0. && m.optics.x > .5 &&
+        if (bounce > 0 && m.optics.w == 0. && h.roughness > .5 &&
             h.t > HashGridGetVoxelSize(level,cacheParams.hashGridParameters) &&
             SharcGetCachedRadiance(cacheParams, cacheHit, cached, true)) {
             L += weight * cached * (bounce == 1 ? f.lens.w : 1.);
@@ -288,22 +288,37 @@ vec3 transport(vec3 o, vec3 d, out vec3 specular) {
             Material adjacent = palette[outside];
             float exteriorIOR = adjacent.optics.w > 0. ? adjacent.optics.z : 1.;
             float eta = entering ? exteriorIOR / m.optics.z : m.optics.z / exteriorIOR;
-            float F = dielectric(clamp(dot(n, -d), 0., 1.), eta);
+            vec3 interfaceNormal = n;
+            if (h.roughness > 0.) {
+                bool glossy;
+                vec3 reflected = sampleBsdf(makeBsdf(h,n,-d,false,true),glossy);
+                if (dot(reflected,n) > 0.) interfaceNormal = normalize(reflected-d);
+                vec3 transmitted = refract(d,interfaceNormal,eta);
+                if (dot(transmitted, n) > 0.) interfaceNormal = n;
+            }
+            float F = dielectric(clamp(dot(interfaceNormal, -d), 0., 1.), eta);
             if (random() < F) {
                 if (++used.y > f.budgets.y)
                     break;
-                d = reflect(d, n);
+                d = reflect(d, interfaceNormal);
                 o = p + n * BIAS;
             } else {
                 if (++used.z > f.budgets.z)
                     break;
-                d = normalize(refract(d, n, eta));
+                d = normalize(refract(d, interfaceNormal, eta));
                 o = p - n * BIAS;
                 weight *= eta * eta;
                 sigma = entering ? (m.absorption.rgb - log(max(h.albedo, vec3(.001)))) * m.absorption.a
                                  : (adjacent.optics.w > 0. ? adjacent.absorption.rgb * adjacent.absorption.a
                                                            : vec3(0));
             }
+            pathPdf = -1.;
+        } else if (h.roughness == 0. && m.optics.y == 1.) {
+            if (++used.y > f.budgets.y) break;
+            if (bounce == 0) { primary = L; specRatio = vec3(1); }
+            weight *= schlick(h.albedo, dot(n, -d));
+            o = p + n * BIAS;
+            d = reflect(d, n);
             pathPdf = -1.;
         } else {
             bool allowD = used.x < f.budgets.x && enabled(GI), allowS = used.y < f.budgets.y;

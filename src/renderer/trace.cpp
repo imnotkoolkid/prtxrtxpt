@@ -95,14 +95,14 @@ void dependency(vk::CommandBuffer cmd, vk::PipelineStageFlags src, vk::PipelineS
 }
 } 
 
-TraceRenderer::TraceRenderer(Resources &r, vk::ImageView atlasView, vk::Sampler nearest, Submit transfer)
-    : gpu(r), device(r.device), atlas(atlasView), sampler(nearest), submit(std::move(transfer))
+TraceRenderer::TraceRenderer(Resources &r, vk::ImageView atlasView, vk::ImageView roughnessView, vk::Sampler nearest, Submit transfer)
+    : gpu(r), device(r.device), atlas(atlasView), roughness(roughnessView), sampler(nearest), submit(std::move(transfer))
 {
     auto cs = vk::ShaderStageFlagBits::eCompute;
     traceSet =
         setLayout(device,
                   {Type::eUniformBuffer, storage, storage, storage, sampled, sampled, sampled, sampled,
-                   Type::eStorageImage, Type::eStorageImage, Type::eStorageImage, sampled, Type::eStorageImage, sampled, Type::eStorageImage},
+                   Type::eStorageImage, Type::eStorageImage, Type::eStorageImage, sampled, Type::eStorageImage, sampled, Type::eStorageImage, sampled},
                   cs);
     filterSet = setLayout(
         device,
@@ -315,7 +315,7 @@ void TraceRenderer::resizeReconstruction(vk::Extent2D display)
 void TraceRenderer::bind()
 {
     vk::DescriptorPoolSize sizes[] = {
-        {Type::eUniformBuffer, 4}, {storage, 8}, {sampled, 60}, {Type::eStorageImage, 30}};
+        {Type::eUniformBuffer, 4}, {storage, 8}, {sampled, 62}, {Type::eStorageImage, 30}};
     pool = device.createDescriptorPoolUnique(vk::DescriptorPoolCreateInfo({}, 13, sizes));
     auto allocate = [&](vk::DescriptorSetLayout layout)
     { return device.allocateDescriptorSets(vk::DescriptorSetAllocateInfo(*pool, layout))[0]; };
@@ -353,6 +353,7 @@ void TraceRenderer::bind()
         buffer(f.trace, 1, *grid.buffer.handle, storage);
         buffer(f.trace, 2, *materials.buffer.handle, storage);
         buffer(f.trace, 3, *lights.buffer.handle, storage);
+        image(f.trace, 15, roughness, sampled, vk::ImageLayout::eShaderReadOnlyOptimal);
         image(f.trace, 4, atlas, sampled, vk::ImageLayout::eShaderReadOnlyOptimal);
         image(f.trace, 5, *old.color.view, sampled);
         image(f.trace, 6, *old.geometry.view, sampled);

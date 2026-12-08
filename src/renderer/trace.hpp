@@ -11,7 +11,7 @@ class TraceRenderer
     Dlss dlss;
 #endif
     using Submit = std::function<void(std::function<void(vk::CommandBuffer)>)>;
-    TraceRenderer(Resources &, vk::ImageView atlas, vk::Sampler, Submit);
+    TraceRenderer(Resources &, vk::ImageView atlas, vk::ImageView roughness, vk::Sampler, Submit);
     void load(std::shared_ptr<World>);
     void presentation(vk::RenderPass);
     void record(vk::CommandBuffer, vk::Extent2D, const Camera &, const TraceSettings &, unsigned frame);
@@ -32,7 +32,7 @@ class TraceRenderer
     };
     Resources &gpu;
     vk::Device device;
-    vk::ImageView atlas;
+    vk::ImageView atlas, roughness;
     vk::Sampler sampler;
     Submit submit;
     TraceScene scene;

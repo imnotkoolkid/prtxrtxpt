@@ -6,6 +6,7 @@ struct Material {
 layout(std430, binding = 2) readonly buffer Materials { Material palette[]; };
 layout(std430, binding = 3) readonly buffer Emitters { uint lights[]; };
 layout(binding = 4) uniform sampler2D atlas;
+layout(binding = 15) uniform sampler2D roughnessAtlas;
 const uint TABLE = 12288u;
 const int CUBE = 0, SLAB = 1, WALL = 2, CROSS = 3, FENCE = 4, TILE = 5, PILLAR = 6;
 struct Hit {
@@ -13,8 +14,9 @@ struct Hit {
     uint id;
     vec3 n, albedo;
     ivec3 cell;
+    float roughness;
 };
-Hit miss(float t) { return Hit(t, 0u, vec3(0), vec3(0), ivec3(0)); }
+Hit miss(float t) { return Hit(t, 0u, vec3(0), vec3(0), ivec3(0), 1.); }
 uint address(ivec3 c) { return uint(c.x * 256 + c.y * 16 + c.z); }
 uint voxel(uint page, ivec3 c) {
     uint i = address(c & 15);
@@ -62,7 +64,7 @@ void boxInterval(vec3 o, vec3 d, vec3 inv, vec3 lo, vec3 hi, out vec3 nearT, out
         if (parallel[i] && (o[i] < lo[i] || o[i] > hi[i]))
             farT[i] = -INF;
 }
-vec4 surfaceColor(ivec4 b, vec3 n, vec3 p, bool alternate) {
+ivec2 surfacePixel(ivec4 b, vec3 n, vec3 p, bool alternate) {
     int tile = b.x, flags = b.z;
     ivec2 pixel;
     if (tile < 0) {
@@ -86,7 +88,7 @@ vec4 surfaceColor(ivec4 b, vec3 n, vec3 p, bool alternate) {
         ivec2 texel = ivec2(clamp(uv, 0., .999999) * 16.);
         pixel = ivec2((i & 31) * 16, (i >> 5) * 16) + ivec2(texel.x, 15 - texel.y);
     }
-    return texelFetch(atlas, pixel, 0);
+    return pixel;
 }
 void candidate(inout Hit h, ivec3 cell, uint id, Material m, float t, vec3 p, vec3 n, bool alternate) {
     if (t <= .000015 || t >= h.t || any(lessThan(p, vec3(-.00005))) || any(greaterThan(p, vec3(1.00005))))
@@ -108,14 +110,17 @@ void candidate(inout Hit h, ivec3 cell, uint id, Material m, float t, vec3 p, ve
             }
         }
     }
-    vec4 texel = surfaceColor(m.block, n, p, alternate);
+    ivec2 pixel = surfacePixel(m.block, n, p, alternate);
+    vec4 texel = texelFetch(atlas, pixel, 0);
     if (texel.a < .5 && m.optics.w == 0.)
         return;
     vec3 color = mix(pow((texel.rgb + .055) / 1.055, vec3(2.4)), texel.rgb / 12.92,
                      lessThanEqual(texel.rgb, vec3(.04045)));
     if (m.optics.w > 0.)
         color = mix(vec3(.98), color, .22 * texel.a);
-    h = Hit(t, id, n, min(color, vec3(.99)), cell);
+    const float levels[4] = float[4](0., .15, .30, .76);
+    int finish = int(round(texelFetch(roughnessAtlas, pixel, 0).r * 3.));
+    h = Hit(t, id, n, min(color, vec3(.99)), cell, levels[finish]);
 }
 Hit intersectCell(vec3 o, vec3 d, vec3 inv, ivec3 cell, uint id, float end) {
     Hit h = miss(end + .00004);
@@ -200,7 +205,7 @@ Hit trace(vec3 o, vec3 d, bool visibility) {
             if (id != 0u) {
                 ivec4 block = palette[id].block;
                 if (visibility && block.y == CUBE && (block.z & 32) == 0 && palette[id].optics.w == 0.)
-                    return Hit(t, id, vec3(0), vec3(0), cell);
+                    return Hit(t, id, vec3(0), vec3(0), cell, 1.);
                 Hit hit = intersectCell(o - vec3(cell), d, inv, cell, id, min(next, float(f.limits.w)));
                 if (hit.id != 0u)
                     return hit;

@@ -1,5 +1,6 @@
 #include <windows.h>
 1 ICON "assets/icon.ico"
+103 RCDATA "assets/roughness.png"
 101 RCDATA "assets/atlas.rgba"
 102 RCDATA "assets/maps/TestMap.txt"
 200 DIALOGEX 0,0,385,240

@@ -23,6 +23,7 @@ void main(){
     vec3 a=texelFetch(albedo,p,0).rgb;
     vec4 optics=palette[uint(max(g.w,0.))>>7u].optics;
     vec3 diff=hit ? a*(1.-optics.y)*(1.-optics.w) : vec3(0.);
+    float roughness = float((uint(max(g.w,0.)) >> 3u) & 15u) / 15.;
     float dielectric=pow((optics.z-1.)/max(.001,optics.z+1.),2.);
     vec3 spec=hit ? mix(vec3(dielectric),a,optics.y) : vec3(0.);
     vec3 v=transpose(basis(f.camera.w,f.lens.x))*(hit ? g.xyz-f.camera.xyz : g.xyz);
@@ -34,7 +35,7 @@ void main(){
     imageStore(color,p,vec4(min(hdr,vec3(65504)),1));
     imageStore(specAlbedo,p,vec4(spec,1));
     imageStore(diffuseAlbedo,p,vec4(diff,1));
-    imageStore(normalRoughness,p,vec4(hit ? guideNormal(g.w) : vec3(0),hit ? optics.x : 1.));
+    imageStore(normalRoughness,p,vec4(hit ? guideNormal(g.w) : vec3(0),hit ? roughness : 1.));
     imageStore(depth,p,vec4(hit ? v.z : 65504.));
     imageStore(motion,p,vec4(clamp(velocity,-65504.,65504.),0,0));
 }

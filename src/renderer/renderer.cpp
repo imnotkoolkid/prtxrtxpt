@@ -1,6 +1,9 @@
 #include "renderer.hpp"
 #include "trace.hpp"
 #include <DirectXMath.h>
+#include <wincodec.h>
+#include <winrt/base.h>
+#pragma comment(lib, "windowscodecs.lib")
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -59,7 +62,7 @@ struct Renderer::State : Resources
     vk::Format colorFormat{}, depthFormat{};
     vk::UniqueRenderPass pass;
     vk::UniquePipeline opaquePipeline, cutoutPipeline;
-    Texture atlas;
+    Texture atlas, roughnessAtlas;
     vk::UniqueSampler sampler;
     vk::UniqueDescriptorPool descriptorPool;
     vk::DescriptorSet set;
@@ -234,7 +237,7 @@ struct Renderer::State : Resources
         vk::PushConstantRange pc(vk::ShaderStageFlagBits::eVertex, 0, 64);
         layout = device->createPipelineLayoutUnique(vk::PipelineLayoutCreateInfo({}, *descriptors, pc));
         loadAtlas();
-        tracer = std::make_unique<TraceRenderer>(*this, *atlas.view, *sampler,
+        tracer = std::make_unique<TraceRenderer>(*this, *atlas.view, *roughnessAtlas.view, *sampler,
             [this](auto record) { transfer(record); });
 #ifdef PRTX_DLSS
         if (ngxExtensions && rrFormatsSupported) tracer->dlss.init(*instance,*this);
@@ -265,24 +268,20 @@ struct Renderer::State : Resources
         device->resetFences(*transferFence);
     }
 
-    void loadAtlas()
+    Texture uploadAtlas(const void *pixels, size_t bytes, vk::Format format)
     {
-        auto module = GetModuleHandleW(nullptr);
-        auto r = FindResourceW(module, MAKEINTRESOURCEW(101), MAKEINTRESOURCEW(10));
-        if (!r || SizeofResource(module, r) != 512 * 512 * 4)
-            throw std::runtime_error("Embedded atlas is missing.");
-        auto staging = stage(LockResource(LoadResource(module, r)), 512 * 512 * 4);
+        auto staging = stage(pixels, bytes);
         auto aspect  = vk::ImageAspectFlagBits::eColor;
-        atlas = texture({512, 512}, vk::Format::eR8G8B8A8Unorm,
+        auto image = texture({512, 512}, format,
                         vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled, aspect);
         transfer([&](vk::CommandBuffer c) {
             vk::ImageMemoryBarrier b({}, vk::AccessFlagBits::eTransferWrite,
                                      vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal,
                                      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-                                     *atlas.image, {aspect, 0, 1, 0, 1});
+                                     *image.image, {aspect, 0, 1, 0, 1});
             c.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe,
                               vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, b);
-            c.copyBufferToImage(*staging.handle, *atlas.image, b.newLayout,
+            c.copyBufferToImage(*staging.handle, *image.image, b.newLayout,
                                 vk::BufferImageCopy(0, 0, 0, {aspect, 0, 0, 1}, {0, 0, 0}, {512, 512, 1}));
             b.oldLayout = b.newLayout;
             b.newLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
@@ -291,6 +290,41 @@ struct Renderer::State : Resources
             c.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
                               vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eComputeShader, {}, {}, {}, b);
         });
+        return image;
+    }
+
+    void loadAtlas()
+    {
+        auto module = GetModuleHandleW(nullptr);
+        auto resource = [&](int id, DWORD &bytes) {
+            auto r = FindResourceW(module, MAKEINTRESOURCEW(id), RT_RCDATA);
+            bytes = r ? SizeofResource(module,r) : 0;
+            auto data = r ? LockResource(LoadResource(module,r)) : nullptr;
+            if (!data || !bytes) throw std::runtime_error("Missing embedded atlas.");
+            return static_cast<BYTE *>(data);
+        };
+        DWORD bytes{};
+        auto color = resource(101,bytes);
+        if (bytes != 512*512*4) throw std::runtime_error("Invalid color atlas size.");
+        atlas = uploadAtlas(color,bytes,vk::Format::eR8G8B8A8Unorm);
+
+        auto png = resource(103,bytes);
+        auto factory = winrt::create_instance<IWICImagingFactory>(CLSID_WICImagingFactory);
+        winrt::com_ptr<IWICStream> stream;
+        winrt::check_hresult(factory->CreateStream(stream.put()));
+        winrt::check_hresult(stream->InitializeFromMemory(png,bytes));
+        winrt::com_ptr<IWICBitmapDecoder> decoder;
+        winrt::check_hresult(factory->CreateDecoderFromStream(stream.get(),nullptr,WICDecodeMetadataCacheOnLoad,decoder.put()));
+        winrt::com_ptr<IWICBitmapFrameDecode> frame;
+        winrt::check_hresult(decoder->GetFrame(0,frame.put()));
+        UINT width{}, height{};
+        winrt::check_hresult(frame->GetSize(&width,&height));
+        if (width!=512 || height!=512) throw std::runtime_error("Roughness atlas must be 512 x 512 pixels.");
+        winrt::com_ptr<IWICBitmapSource> gray;
+        winrt::check_hresult(WICConvertBitmapSource(GUID_WICPixelFormat8bppGray,frame.get(),gray.put()));
+        std::vector<BYTE> levels(width*height);
+        winrt::check_hresult(gray->CopyPixels(nullptr,width,UINT(levels.size()),levels.data()));
+        roughnessAtlas = uploadAtlas(levels.data(),levels.size(),vk::Format::eR8Unorm);
         sampler = device->createSamplerUnique({});
         vk::DescriptorPoolSize capacity(vk::DescriptorType::eCombinedImageSampler, 1);
         descriptorPool = device->createDescriptorPoolUnique(vk::DescriptorPoolCreateInfo({}, 1, capacity));
